@@ -1,0 +1,388 @@
+name: Build Bedwars Levelhead
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project files
+        run: |
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx1G
+          org.gradle.parallel=true
+
+          # Check https://fabricmc.net/develop/ for the latest values for your Minecraft version
+          minecraft_version=26.3
+          loader_version=0.19.5
+          loom_version=1.17-SNAPSHOT
+          fabric_api_version=0.165.0+26.3
+
+          mod_version=1.0.0
+          maven_group=com.example.bwlevelhead
+          archives_base_name=bwlevelhead
+          EOF
+          cat > build.gradle << 'EOF'
+          plugins {
+              // Non-obfuscated plugin id (Minecraft 26.1+)
+              id 'net.fabricmc.fabric-loom' version "${loom_version}"
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 25
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+          EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json << 'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "bwlevelhead",
+            "version": "${version}",
+            "name": "Bedwars Levelhead",
+            "description": "Shows each player's Hypixel Bedwars level on their nametag, above their head.",
+            "authors": ["you"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.bwlevelhead.BedwarsLevelheadClient"]
+            },
+            "mixins": [
+              { "config": "bwlevelhead.client.mixins.json", "environment": "client" }
+            ],
+            "depends": {
+              "fabricloader": ">=0.19.0",
+              "minecraft": "~26.3",
+              "java": ">=25",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/bwlevelhead.client.mixins.json << 'EOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "com.example.bwlevelhead.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "EntityRendererMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
+          }
+          EOF
+          mkdir -p src/main/java/com/example/bwlevelhead/mixin
+          cat > src/main/java/com/example/bwlevelhead/mixin/EntityRendererMixin.java << 'EOF'
+          package com.example.bwlevelhead.mixin;
+
+          import com.example.bwlevelhead.BedwarsLevelheadClient;
+          import net.minecraft.client.renderer.entity.EntityRenderer;
+          import net.minecraft.client.renderer.entity.state.EntityRenderState;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.player.Player;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /**
+           * After vanilla has filled in the render state, prefix the player's nametag
+           * (the text floating above their head) with their Bedwars level.
+           */
+          @Mixin(EntityRenderer.class)
+          public abstract class EntityRendererMixin {
+
+              @Inject(method = "extractRenderState", at = @At("TAIL"))
+              private void bwlevelhead$addLevel(Entity entity, EntityRenderState state, float partialTick, CallbackInfo ci) {
+                  if (state.nameTag == null) return;              // vanilla decided no nametag is shown
+                  if (!(entity instanceof Player player)) return;
+
+                  Component level = BedwarsLevelheadClient.levelFor(player);
+                  if (level == null) return;
+
+                  state.nameTag = Component.empty().append(level).append(Component.literal(" ")).append(state.nameTag);
+              }
+          }
+          EOF
+          mkdir -p src/main/java/com/example/bwlevelhead
+          cat > src/main/java/com/example/bwlevelhead/BedwarsLevelheadClient.java << 'EOF'
+          package com.example.bwlevelhead;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.MutableComponent;
+          import net.minecraft.network.chat.Style;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.scores.DisplaySlot;
+          import net.minecraft.world.scores.Objective;
+
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URI;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.Map;
+          import java.util.Properties;
+          import java.util.Set;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.LinkedBlockingQueue;
+
+          public class BedwarsLevelheadClient implements ClientModInitializer {
+
+              private static final long RETRY_AFTER_MS = 60_000L;
+              private static final String STAR = "\u272B";
+
+              private static final Map<UUID, Integer> CACHE = new ConcurrentHashMap<>();   // -1 = no data (nicked etc.)
+              private static final Map<UUID, Long> FAILED_AT = new ConcurrentHashMap<>();
+              private static final Set<UUID> PENDING = ConcurrentHashMap.newKeySet();
+              private static final LinkedBlockingQueue<UUID> QUEUE = new LinkedBlockingQueue<>();
+
+              private static volatile String apiKey = "";
+              private static volatile boolean enabled = true;
+              private static Path configFile;
+
+              @Override
+              public void onInitializeClient() {
+                  configFile = FabricLoader.getInstance().getConfigDir().resolve("bwlevelhead.properties");
+                  loadConfig();
+
+                  Thread worker = new Thread(BedwarsLevelheadClient::workerLoop, "BWLevelhead-Fetcher");
+                  worker.setDaemon(true);
+                  worker.start();
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                          dispatcher.register(ClientCommands.literal("bwlevelhead")
+                                  .then(ClientCommands.literal("apikey")
+                                          .then(ClientCommands.argument("key", StringArgumentType.word())
+                                                  .executes(ctx -> {
+                                                      apiKey = StringArgumentType.getString(ctx, "key").trim();
+                                                      CACHE.clear();
+                                                      FAILED_AT.clear();
+                                                      saveConfig();
+                                                      ctx.getSource().sendFeedback(Component.literal("[Levelhead] API key saved."));
+                                                      return 1;
+                                                  })))
+                                  .then(ClientCommands.literal("toggle").executes(ctx -> {
+                                      enabled = !enabled;
+                                      saveConfig();
+                                      ctx.getSource().sendFeedback(Component.literal("[Levelhead] " + (enabled ? "Enabled." : "Disabled.")));
+                                      return 1;
+                                  }))
+                                  .then(ClientCommands.literal("clear").executes(ctx -> {
+                                      CACHE.clear();
+                                      FAILED_AT.clear();
+                                      ctx.getSource().sendFeedback(Component.literal("[Levelhead] Cache cleared."));
+                                      return 1;
+                                  }))));
+              }
+
+              // ------------------------------------------------------------------ called from the mixin
+
+              /** Returns the coloured "[123✫]" component, or null if nothing should be shown (yet). */
+              public static Component levelFor(Player player) {
+                  if (!enabled || apiKey.isEmpty()) return null;
+
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!inBedwars(mc)) return null;
+
+                  UUID id = player.getUUID();
+                  if (id.version() != 4) return null;                 // skip NPCs / fake entities
+
+                  Integer level = request(id);
+                  if (level == null || level < 0) return null;
+                  return format(level);
+              }
+
+              private static boolean inBedwars(Minecraft mc) {
+                  if (mc.level == null) return false;
+                  Objective sidebar = mc.level.getScoreboard().getDisplayObjective(DisplaySlot.SIDEBAR);
+                  if (sidebar == null) return false;
+                  return sidebar.getDisplayName().getString().toUpperCase().contains("BED WARS");
+              }
+
+              // Hypixel prestige colours: one colour per 100 levels, rainbow at 1000+
+              private static Component format(int lvl) {
+                  if (lvl >= 1000) {
+                      ChatFormatting[] rainbow = {ChatFormatting.RED, ChatFormatting.GOLD, ChatFormatting.YELLOW,
+                              ChatFormatting.GREEN, ChatFormatting.AQUA, ChatFormatting.LIGHT_PURPLE};
+                      String text = "[" + lvl + STAR + "]";
+                      MutableComponent out = Component.empty();
+                      for (int i = 0; i < text.length(); i++) {
+                          out.append(Component.literal(String.valueOf(text.charAt(i)))
+                                  .withStyle(Style.EMPTY.withColor(rainbow[i % rainbow.length])));
+                      }
+                      return out;
+                  }
+                  ChatFormatting[] c = {ChatFormatting.GRAY, ChatFormatting.WHITE, ChatFormatting.GOLD, ChatFormatting.AQUA,
+                          ChatFormatting.DARK_GREEN, ChatFormatting.DARK_AQUA, ChatFormatting.DARK_RED,
+                          ChatFormatting.LIGHT_PURPLE, ChatFormatting.BLUE, ChatFormatting.DARK_PURPLE};
+                  return Component.literal("[" + lvl + STAR + "]").withStyle(Style.EMPTY.withColor(c[lvl / 100]));
+              }
+
+              // ------------------------------------------------------------------ fetching
+
+              /** Returns cached level, or queues a lookup and returns null. */
+              private static Integer request(UUID id) {
+                  Integer cached = CACHE.get(id);
+                  if (cached != null) return cached;
+
+                  Long failed = FAILED_AT.get(id);
+                  if (failed != null && System.currentTimeMillis() - failed < RETRY_AFTER_MS) return null;
+
+                  if (PENDING.add(id)) QUEUE.add(id);
+                  return null;
+              }
+
+              private static void workerLoop() {
+                  while (true) {
+                      try {
+                          UUID id = QUEUE.take();
+                          fetch(id);
+                          Thread.sleep(1100);   // stay under the dev-key rate limit
+                      } catch (InterruptedException ie) {
+                          return;
+                      } catch (Throwable t) {
+                          t.printStackTrace();
+                      }
+                  }
+              }
+
+              private static void fetch(UUID id) {
+                  HttpURLConnection con = null;
+                  try {
+                      con = (HttpURLConnection) URI.create("https://api.hypixel.net/v2/player?uuid=" + id).toURL().openConnection();
+                      con.setRequestProperty("API-Key", apiKey);
+                      con.setRequestProperty("User-Agent", "BedwarsLevelhead/1.0");
+                      con.setConnectTimeout(5000);
+                      con.setReadTimeout(5000);
+
+                      if (con.getResponseCode() != 200) {           // bad key / rate limited / outage
+                          FAILED_AT.put(id, System.currentTimeMillis());
+                          return;
+                      }
+
+                      JsonObject root = JsonParser.parseReader(new InputStreamReader(con.getInputStream(), StandardCharsets.UTF_8)).getAsJsonObject();
+                      JsonElement playerEl = root.get("player");
+                      if (playerEl == null || playerEl.isJsonNull()) { CACHE.put(id, -1); return; }
+
+                      JsonObject player = playerEl.getAsJsonObject();
+                      int level = -1;
+                      if (player.has("achievements") && player.getAsJsonObject("achievements").has("bedwars_level")) {
+                          level = player.getAsJsonObject("achievements").get("bedwars_level").getAsInt();
+                      } else if (player.has("stats") && player.getAsJsonObject("stats").has("Bedwars")
+                              && player.getAsJsonObject("stats").getAsJsonObject("Bedwars").has("Experience")) {
+                          level = levelFromExp(player.getAsJsonObject("stats").getAsJsonObject("Bedwars").get("Experience").getAsLong());
+                      }
+                      CACHE.put(id, level);
+                  } catch (Exception ex) {
+                      FAILED_AT.put(id, System.currentTimeMillis());
+                  } finally {
+                      PENDING.remove(id);
+                      if (con != null) con.disconnect();
+                  }
+              }
+
+              private static int levelFromExp(long exp) {
+                  int level = (int) (exp / 487000) * 100;
+                  exp %= 487000;
+                  int[] first = {500, 1000, 2000, 3500};
+                  for (int i = 0; i < first.length; i++) {
+                      if (exp < first[i]) return level + i;
+                      exp -= first[i];
+                  }
+                  return level + 4 + (int) (exp / 5000);
+              }
+
+              // ------------------------------------------------------------------ config
+
+              private static void loadConfig() {
+                  try {
+                      if (!Files.exists(configFile)) return;
+                      Properties pr = new Properties();
+                      try (var in = Files.newInputStream(configFile)) { pr.load(in); }
+                      apiKey = pr.getProperty("apiKey", "").trim();
+                      enabled = Boolean.parseBoolean(pr.getProperty("enabled", "true"));
+                  } catch (Exception ignored) {}
+              }
+
+              private static void saveConfig() {
+                  try {
+                      Properties pr = new Properties();
+                      pr.setProperty("apiKey", apiKey);
+                      pr.setProperty("enabled", String.valueOf(enabled));
+                      try (var out = Files.newOutputStream(configFile)) { pr.store(out, "Bedwars Levelhead"); }
+                  } catch (Exception ignored) {}
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.6.0
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: bwlevelhead-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
